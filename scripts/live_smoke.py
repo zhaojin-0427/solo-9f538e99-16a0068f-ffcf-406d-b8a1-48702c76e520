@@ -8,7 +8,10 @@ This script starts two uvicorn services with separate SQLite files.  It tests:
 * quota rejection, restoration, and receiver idempotency;
 * a receiver commit whose only response receipt is destroyed by a fault proxy;
 * restarting the origin, retrying by order number, and preventing duplicate
-  receiver entries or reopening transferred papers.
+  receiver entries or reopening transferred papers;
+* a retry that confirms the receiver's decision while the original request is
+  still waiting, followed by that original request timing out -- it must answer
+  from the committed decision without leaving an error on the order.
 
 It is intentionally standalone so it can run in a container/CI job with the
 project requirements installed:
@@ -122,10 +125,10 @@ def restart_service(
 class ReceiptLossProxy:
     """Forward one POST to B after B commits, then destroy the receipt."""
 
-    def __init__(self, target_port: int, port: int = 0) -> None:
+    def __init__(self, target_port: int, port: int = 0, fail_first_n: int = 1) -> None:
         self.target_port = target_port
         self.port = port
-        self.failures_left = 1
+        self.failures_left = fail_first_n
         self.forwarded = 0
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -196,6 +199,90 @@ class ReceiptLossProxy:
         self.port = actual_port
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+class ReceiptDelayProxy:
+    """Forward the first POST to B, then answer it after a long delay.
+
+    B commits immediately, but the origin gives up waiting (HTTP timeout) while
+    the delayed response is still in flight.  A later retry through the same
+    proxy must be able to confirm the recorded decision while this very first
+    request is still outstanding -- the "old request times out after retry
+    already confirmed" scenario.
+    """
+
+    def __init__(self, target_port: int, port: int = 0, delay: float = 3.0) -> None:
+        self.target_port = target_port
+        self.port = port
+        self.delay = delay
+        self.forwarded = 0
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+
+    def __enter__(self) -> "ReceiptDelayProxy":
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _handle(self) -> None:
+                length = int(self.headers.get("content-length", "0"))
+                body = self.rfile.read(length) if length else b""
+                should_delay = False
+                if self.command == "POST" and self.path == "/internal/transfers":
+                    with outer._lock:
+                        outer.forwarded += 1
+                        should_delay = outer.forwarded == 1
+
+                upstream = http.client.HTTPConnection("127.0.0.1", outer.target_port, timeout=10)
+                headers = {
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in {"host", "connection", "keep-alive", "transfer-encoding"}
+                }
+                headers["Host"] = f"127.0.0.1:{outer.target_port}"
+                headers["Connection"] = "close"
+                upstream.request(self.command, self.path, body=body, headers=headers)
+                response = upstream.getresponse()
+                data = response.read()
+                status = response.status
+                response_headers = response.getheaders()
+                upstream.close()
+
+                if should_delay:
+                    # B has already committed.  Keep this first response in
+                    # flight until after the origin's timeout; a synchronous
+                    # retry will finish and persist the decision meanwhile.
+                    time.sleep(outer.delay)
+
+                try:
+                    self.send_response(status)
+                    for key, value in response_headers:
+                        if key.lower() in {"connection", "keep-alive", "transfer-encoding", "content-length"}:
+                            continue
+                        self.send_header(key, value)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    return
+
+            do_GET = _handle
+            do_POST = _handle
+
+        self._Handler = Handler
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), self._Handler)
+        self.port = self._server.server_address[1]
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return self
 
     def __exit__(self, *_exc: Any) -> None:
@@ -432,6 +519,94 @@ def run_lost_receipt_restart(
     return checks, process_a
 
 
+def run_retry_before_old_timeout(
+    port_a: int,
+    port_b: int,
+    base_a: str,
+    base_b: str,
+    db_a: Path,
+    a_env: dict[str, str],
+    proxy: ReceiptDelayProxy,
+) -> list[str]:
+    """A retry confirms the decision while the original request is still slow.
+
+    The original request then times out.  It must answer from the committed
+    decision instead of reporting an unknown receipt or writing an error onto
+    the order.
+    """
+
+    checks: list[str] = []
+    proxy_url = f"http://127.0.0.1:{proxy.port}"
+    order_no = "TR-SLOW-THEN-RETRY-001"
+    payload = {
+        "order_no": order_no,
+        "paper_nos": ["S-001", "S-002"],
+        "target_base_url": proxy_url,
+    }
+    result: dict[str, Any] = {}
+
+    def old_request() -> None:
+        try:
+            result["response"] = httpx.post(f"{base_a}/transfers", json=payload, timeout=30, trust_env=False)
+        except Exception as exc:  # noqa: BLE001 - reported in assertion below
+            result["exception"] = exc
+
+    thread = threading.Thread(target=old_request)
+    thread.start()
+    # The proxy delays its first response by 3s while A's HTTP_TIMEOUT is 1s.
+    # Give the old request time to reach the receiver and stall on the socket.
+    deadline = time.time() + 5
+    while proxy.forwarded < 1 and time.time() < deadline:
+        time.sleep(0.05)
+    assert proxy.forwarded >= 1, "old request never reached the receiver"
+    assert thread.is_alive(), "old request should still be waiting for its receipt"
+
+    # While this order is still pending, unrelated papers keep working.
+    other_open = assert_status(
+        httpx.post(f"{base_a}/papers/S-003/open", timeout=5, trust_env=False), 200, "open unrelated S-003 while pending"
+    )
+    assert "匿名答卷 S-003" in other_open["body"]
+    assert_status(
+        httpx.post(f"{base_a}/papers/S-003/score", json={"score": 77}, timeout=5, trust_env=False),
+        200,
+        "score unrelated S-003 while pending",
+    )
+    checks.append("旧请求等待期间，其他卷照常开卷、交分")
+
+    r = httpx.post(f"{base_a}/transfers/{order_no}/retry", timeout=15, trust_env=False)
+    retried = assert_status(r, 200, "retry confirms while old request is slow")
+    assert retried["decision"] == "accepted", retried
+    checks.append("旧请求仍等回执时，同一单号重试先确认了接收点决定")
+
+    # Wait for the old request to time out after the retry committed.
+    thread.join(timeout=20)
+    assert not thread.is_alive(), "old request did not finish"
+    assert "exception" not in result, result.get("exception")
+    old = result["response"]
+    assert old.status_code == 200, f"old slow request should answer normally, got {old.status_code}: {old.text}"
+    old_data = old.json()
+    assert old_data["decision"] == "accepted", old_data
+    assert old_data["transferred_paper_nos"] == ["S-001", "S-002"], old_data
+    checks.append("确认后旧请求才超时，仍按已记录决定正常答复")
+
+    order = assert_status(httpx.get(f"{base_a}/transfers/{order_no}", timeout=5, trust_env=False), 200, "order after stale timeout")
+    assert order["last_error"] is None, order
+    assert order["status"] == "accepted", order
+    checks.append("超时未在单据上留下错误，状态仍为 accepted")
+
+    # Exactly one durable receiver entry, and the origin no longer opens it.
+    stored = assert_status(
+        httpx.get(f"{base_b}/internal/transfers/{order_no}", timeout=5, trust_env=False),
+        200,
+        "receiver decision after stale timeout",
+    )
+    assert stored["decision"] == "accepted", stored
+    r = httpx.post(f"{base_a}/papers/S-001/open", timeout=5, trust_env=False)
+    expect_conflict(r, "origin must not reopen transferred S-001")
+    checks.append("原点不会再开已转走的卷，接收记录仅一份")
+    return checks
+
+
 def main() -> int:
     temp_root = Path(tempfile.mkdtemp(prefix="grading-live-"))
     print(f"临时 SQLite/日志目录: {temp_root}")
@@ -459,7 +634,7 @@ def main() -> int:
         assert_status(r, 200, "B order survives restart")
         checks1.append("接收点独立重启后，SQLite 中的拒收结果仍可查回")
 
-        print("\n[1/2] 开卷/调卷交错与拒收实测通过：")
+        print("\n[1/3] 开卷/调卷交错与拒收实测通过：")
         for item in checks1:
             print(f"  ✓ {item}")
 
@@ -506,8 +681,39 @@ def main() -> int:
         assert len(papers) == 2, papers
         checks2.append("接收点重启后仍只有两卷，接收记录持久化")
 
-        print("\n[2/2] 丢回执 + 原点重启恢复实测通过：")
+        print("\n[2/3] 丢回执 + 原点重启恢复实测通过：")
         for item in checks2:
+            print(f"  ✓ {item}")
+
+        # Scenario 3: separate DBs, a proxy that delays the first response,
+        # and a synchronous retry that confirms before the old request times out.
+        db_a3 = temp_root / "a-stale.db"
+        db_b3 = temp_root / "b-stale.db"
+        port_a3, port_b3 = 18087, 18088
+        a3_env = {
+            "SEED_PREFIX": "S",
+            "SEED_COUNT": "3",
+            "MAX_UNSCORED": "10",
+            "HTTP_TIMEOUT": "1",
+            "RECOVERY_ENABLED": "false",
+        }
+        b3_env = {"SEED_PREFIX": "T", "SEED_COUNT": "0", "MAX_UNSCORED": "10"}
+        process_a3 = start_service("point-a-stale", port_a3, db_a3, a3_env)
+        process_b3 = start_service("point-b-stale", port_b3, db_b3, b3_env)
+        processes.extend([process_a3, process_b3])
+        with ReceiptDelayProxy(target_port=port_b3, delay=3.0) as delay_proxy:
+            checks3 = run_retry_before_old_timeout(
+                port_a3,
+                port_b3,
+                f"http://127.0.0.1:{port_a3}",
+                f"http://127.0.0.1:{port_b3}",
+                db_a3,
+                a3_env,
+                delay_proxy,
+            )
+
+        print("\n[3/3] 重试先确认、旧请求后超时实测通过：")
+        for item in checks3:
             print(f"  ✓ {item}")
 
         print("\nLIVE_SMOKE_OK")

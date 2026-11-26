@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 import httpx
 
@@ -22,6 +23,31 @@ from .errors import ApiError
 OPEN_LIKE_STATUSES = {"open", "scored"}
 UNAVAILABLE_AT_ORIGIN = {"transfer_pending", "transferred_out"}
 TERMINAL_ORDER_STATUSES = {"accepted", "rejected", "completed_locally"}
+
+
+@contextmanager
+def _read_snapshot(conn: Any) -> Iterator[None]:
+    """Read one committed SQLite snapshot across several SELECTs.
+
+    With ``isolation_level=None`` every statement would otherwise get its own
+    snapshot, so an order row and its item rows could come from two different
+    committed states (e.g. status ``pending_receiver`` paired with an item
+    already marked ``transferred``).  A deferred read transaction pins all
+    reads to the same commit.
+    """
+
+    if conn.in_transaction:
+        # Already inside the caller's write transaction: reads share it.
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        try:
+            conn.execute("COMMIT")
+        except Exception:
+            conn.rollback()
 
 
 # ---------------------------------------------------------------------------
@@ -291,35 +317,43 @@ def _transfer_dict(conn: Any, row: Any) -> dict[str, Any]:
     kept_nos = _json_loads(data.pop("kept_nos_json", None), [])
     receiver_response = _json_loads(data.pop("receiver_response_json", None), None)
 
-    status = data["status"]
-    if status == "accepted":
-        transferred = list(candidate_nos)
-        kept_final = list(kept_nos)
-        paused: list[str] = []
-        restored: list[str] = []
-    elif status == "rejected":
-        transferred = []
-        restored = list(candidate_nos)
-        # Preserve the leader's batch ordering in the combined "kept" list.
-        kept_set = set(kept_nos) | set(candidate_nos)
-        kept_final = [no for no in requested_nos if no in kept_set]
-        paused = []
-    elif status == "completed_locally":
-        transferred = []
-        kept_final = list(kept_nos)
-        paused = []
-        restored = []
-    else:
-        transferred = []
-        kept_final = list(kept_nos)
-        paused = list(candidate_nos)
-        restored = []
-
     item_rows = conn.execute(
         "SELECT paper_no, role, origin_status, disposition, position FROM transfer_items WHERE order_no = ? ORDER BY position",
         (data["order_no"],),
     ).fetchall()
     items = [dict(item) for item in item_rows]
+
+    # The status row and the item rows are read in the caller's snapshot.  The
+    # paper lists are derived from the same item rows as the reported status,
+    # so a list response can never pair, say, "pending_receiver" with an item
+    # already marked "transferred".
+    status = data["status"]
+
+    def item_nos(disposition: str) -> list[str]:
+        return [item["paper_no"] for item in items if item["disposition"] == disposition]
+
+    if status == "accepted":
+        transferred = item_nos("transferred")
+        kept_final = [item["paper_no"] for item in items if item["role"] == "kept"]
+        paused: list[str] = []
+        restored: list[str] = []
+    elif status == "rejected":
+        transferred = []
+        restored = item_nos("returned_to_pool")
+        # Preserve the leader's batch ordering in the combined "kept" list.
+        kept_set = set(kept_nos) | set(restored)
+        kept_final = [no for no in requested_nos if no in kept_set]
+        paused = []
+    elif status == "completed_locally":
+        transferred = []
+        kept_final = [item["paper_no"] for item in items if item["role"] == "kept"]
+        paused = []
+        restored = []
+    else:
+        transferred = []
+        kept_final = [item["paper_no"] for item in items if item["role"] == "kept"]
+        paused = item_nos("paused_before_receiver")
+        restored = []
 
     result = {
         **data,
@@ -357,10 +391,11 @@ def _transfer_dict(conn: Any, row: Any) -> dict[str, Any]:
 def get_transfer(settings: Settings, order_no: str) -> dict[str, Any]:
     conn = connect(settings.database_path)
     try:
-        row = conn.execute("SELECT * FROM transfer_orders WHERE order_no = ?", (order_no,)).fetchone()
-        if row is None:
-            raise ApiError(404, "transfer_not_found", f"找不到调卷单号 {order_no}", {"order_no": order_no})
-        return _transfer_dict(conn, row)
+        with _read_snapshot(conn):
+            row = conn.execute("SELECT * FROM transfer_orders WHERE order_no = ?", (order_no,)).fetchone()
+            if row is None:
+                raise ApiError(404, "transfer_not_found", f"找不到调卷单号 {order_no}", {"order_no": order_no})
+            return _transfer_dict(conn, row)
     finally:
         conn.close()
 
@@ -368,16 +403,17 @@ def get_transfer(settings: Settings, order_no: str) -> dict[str, Any]:
 def list_transfers(settings: Settings, status_filter: str | None = None) -> list[dict[str, Any]]:
     conn = connect(settings.database_path)
     try:
-        if status_filter:
-            rows = conn.execute(
-                "SELECT * FROM transfer_orders WHERE status = ? ORDER BY created_at DESC, order_no",
-                (status_filter,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM transfer_orders ORDER BY created_at DESC, order_no",
-            ).fetchall()
-        return [_transfer_dict(conn, row) for row in rows]
+        with _read_snapshot(conn):
+            if status_filter:
+                rows = conn.execute(
+                    "SELECT * FROM transfer_orders WHERE status = ? ORDER BY created_at DESC, order_no",
+                    (status_filter,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM transfer_orders ORDER BY created_at DESC, order_no",
+                ).fetchall()
+            return [_transfer_dict(conn, row) for row in rows]
     finally:
         conn.close()
 
@@ -429,8 +465,10 @@ def create_transfer(
                     f"单号 {order_no} 已指定其他接收点",
                     {"existing_order": detail},
                 )
+            # Build the response from this transaction's snapshot, then commit.
+            detail = _transfer_dict(conn, existing)
             conn.commit()
-            return _transfer_dict(conn, existing), False
+            return detail, False
 
         placeholders = ",".join("?" for _ in paper_nos)
         rows = conn.execute(
@@ -533,10 +571,13 @@ def create_transfer(
             """,
             item_records,
         )
+        # Build the response from this transaction's snapshot, then commit, so
+        # the order status and item dispositions belong to the same commit.
+        row = conn.execute("SELECT * FROM transfer_orders WHERE order_no = ?", (order_no,)).fetchone()
+        detail = _transfer_dict(conn, row)
         conn.commit()
         created = True
-        row = conn.execute("SELECT * FROM transfer_orders WHERE order_no = ?", (order_no,)).fetchone()
-        return _transfer_dict(conn, row), created
+        return detail, created
     except Exception:
         conn.rollback()
         raise
@@ -576,14 +617,59 @@ def _receiver_payload(settings: Settings, order: dict[str, Any]) -> dict[str, An
 
 
 def _record_origin_transport_error(settings: Settings, order_no: str, message: str) -> None:
+    """Record a transport failure, but never on an already-finalized order.
+
+    A retry (or the background reconciler) may have confirmed the receiver
+    decision while this older request was still waiting for its receipt.  In
+    that case the order already carries the real result and must not be
+    polluted with a stale "receipt unknown" error.
+    """
+
     conn = connect(settings.database_path)
     try:
         conn.execute(
-            "UPDATE transfer_orders SET last_error = ?, updated_at = ? WHERE order_no = ?",
+            """
+            UPDATE transfer_orders
+            SET last_error = ?, updated_at = ?
+            WHERE order_no = ? AND status = 'pending_receiver'
+            """,
             (message[:2000], now_iso(), order_no),
         )
     finally:
         conn.close()
+
+
+def _reload_after_transport_failure(
+    settings: Settings, order_no: str, message: str
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Return the committed result if another attempt already finalized it.
+
+    The transport failure itself is only recorded while the order is still
+    ``pending_receiver``.  The second element is the freshest order view, used
+    for error details if the outcome genuinely remains unknown.
+    """
+
+    def finalized() -> dict[str, Any] | None:
+        latest = get_transfer(settings, order_no)
+        if latest["status"] not in TERMINAL_ORDER_STATUSES:
+            return None
+        latest["recovered_by_concurrent_request"] = True
+        latest["message"] = (
+            "本次请求等待回执时失败，但同一单号已经由重试/后台对账确认；"
+            "按已记录的决定正常答复，本次错误未记入单据"
+        )
+        return latest
+
+    # Check before and after recording: a concurrent finalize may land between
+    # the two, and the conditional UPDATE then touches no row at all.
+    latest = finalized()
+    if latest is not None:
+        return latest, latest
+    _record_origin_transport_error(settings, order_no, message)
+    current = get_transfer(settings, order_no)
+    if current["status"] in TERMINAL_ORDER_STATUSES:
+        return finalized(), current
+    return None, current
 
 
 def finalize_origin_from_receiver(
@@ -602,8 +688,12 @@ def finalize_origin_from_receiver(
         if row is None:
             raise ApiError(404, "transfer_not_found", f"找不到调卷单号 {order_no}")
         if row["status"] in TERMINAL_ORDER_STATUSES:
+            # Another request (retry/background reconciliation) finalized this
+            # order first.  Its decision is the one already reported to the
+            # group leader; keep it and do not overwrite it with this receipt.
+            detail = _transfer_dict(conn, row)
             conn.commit()
-            return _transfer_dict(conn, row)
+            return detail
 
         candidate_nos = _json_loads(row["candidate_nos_json"], [])
         receiver_nos = normalize_paper_nos(receiver_result.get("paper_nos"))
@@ -683,9 +773,10 @@ def finalize_origin_from_receiver(
                 order_no,
             ),
         )
-        conn.commit()
         row = conn.execute("SELECT * FROM transfer_orders WHERE order_no = ?", (order_no,)).fetchone()
-        return _transfer_dict(conn, row)
+        detail = _transfer_dict(conn, row)
+        conn.commit()
+        return detail
     except Exception:
         conn.rollback()
         raise
@@ -702,6 +793,17 @@ def attempt_receiver(settings: Settings, order_no: str) -> dict[str, Any]:
     if not target_url:
         raise ApiError(400, "missing_target", "没有可用的接收点地址")
 
+    def failed(message: str, status_code: int, code: str, user_message: str, details: dict[str, Any]) -> dict[str, Any]:
+        # A concurrent retry/reconciler may have finished this order while we
+        # were waiting.  If so, answer with that committed decision and do not
+        # add this request's transport error to the order.  Otherwise the
+        # origin still has no confirmed result: report it as unknown and keep
+        # the candidate papers paused.
+        latest, current = _reload_after_transport_failure(settings, order_no, message)
+        if latest is not None:
+            return latest
+        raise ApiError(status_code, code, user_message, {**details, "order": current})
+
     payload = _receiver_payload(settings, order)
     url = target_url.rstrip("/") + "/internal/transfers"
     try:
@@ -709,40 +811,37 @@ def attempt_receiver(settings: Settings, order_no: str) -> dict[str, Any]:
             response = client.post(url, json=payload)
     except httpx.HTTPError as exc:
         message = f"调用接收点失败，回执状态未知：{type(exc).__name__}: {exc}"
-        _record_origin_transport_error(settings, order_no, message)
-        latest = get_transfer(settings, order_no)
-        raise ApiError(
+        return failed(
+            message,
             503,
             "transfer_receipt_uncertain",
             "接收点调用失败或回执丢失；接收决定可能已经入账。卷号继续暂停开卷，请用原单号重试。",
-            {"order": latest, "transport_error": str(exc)},
-        ) from exc
+            {"transport_error": str(exc)},
+        )
 
     if response.status_code != 200:
         message = f"接收点返回 HTTP {response.status_code}: {response.text[:1000]}"
-        _record_origin_transport_error(settings, order_no, message)
-        latest = get_transfer(settings, order_no)
         # A 4xx could be a validation bug.  We deliberately do not restore the
         # papers unless the receiver durably records an explicit rejection.
-        raise ApiError(
+        return failed(
+            message,
             502,
             "receiver_not_confirmed",
             "接收点未给出可入账的明确接收/拒收结果；卷号继续暂停开卷，可修复后凭原单号重试",
-            {"order": latest, "receiver_status_code": response.status_code, "receiver_body": response.text[:2000]},
+            {"receiver_status_code": response.status_code, "receiver_body": response.text[:2000]},
         )
 
     try:
         receiver_result = response.json()
-    except ValueError as exc:
+    except ValueError:
         message = f"接收点返回了非 JSON 回执：{response.text[:1000]}"
-        _record_origin_transport_error(settings, order_no, message)
-        latest = get_transfer(settings, order_no)
-        raise ApiError(
+        return failed(
+            message,
             502,
             "bad_receiver_response",
             "接收点回执无法解析；为避免重复入账，请凭原单号重试",
-            {"order": latest},
-        ) from exc
+            {},
+        )
 
     return finalize_origin_from_receiver(settings, order_no, receiver_result)
 

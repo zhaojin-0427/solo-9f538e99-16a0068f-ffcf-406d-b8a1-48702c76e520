@@ -175,6 +175,19 @@ POST http://localhost:8001/internal/transfers
 6. 接收点按单号返回原结果，不重复插入；
 7. 原点据此把候选卷改为 `transferred_out`，或在拒收时恢复为 `unopened`。
 
+### 并发重试与旧请求超时
+
+同一个单号可能被多个请求同时处理：后台对账、组长显式重试、以及最初仍在等回执的请求。规则如下：
+
+- **原点已有结果时**：较旧的请求在等待回执时发生超时等传输失败，会先按单号重新读取单据；若重试或后台对账已经确认了接收点决定，就按该已提交结果正常答复（响应带 `recovered_by_concurrent_request: true`），**不会**把本次传输错误写进单据。
+- **原点仍未确认时**：仍返回 `transfer_receipt_uncertain`（503），单据保留 `last_error`，待转卷继续 `transfer_pending` 暂停开卷，等待重试。
+- 传输错误的记录使用带 `status = 'pending_receiver'` 条件的 UPDATE，因此已最终确认的单据不会被迟到的错误覆盖。
+- 若两个请求都拿到接收点回执，先完成 `finalize` 的一次生效；后到者读到终态后直接返回该终态，不重复改写卷状态或覆盖首次决定。
+
+### 查单/列单的单次快照
+
+`GET /transfers/{order_no}` 与 `GET /transfers` 先开启一个 SQLite 读事务，再依次读取单据行和明细行。因此同一响应中的 `status`、卷号清单和逐卷 `disposition` 一定来自**同一次已提交的读取快照**，不会出现“单据仍 `pending_receiver`、明细却已 `transferred`”的组合。写入路径在提交前也用同一事务快照构造响应。
+
 SQLite 使用 `synchronous=FULL`、WAL 和 `busy_timeout`。每个服务只连接自己的 `DATABASE_PATH`，可单独 `docker compose restart`。
 
 ## 4. 主要 HTTP 接口
@@ -207,12 +220,13 @@ pip install -r requirements.txt
 
 python scripts/live_smoke.py
 python scripts/concurrency_check.py
+python scripts/consistency_check.py
 ```
 
 本次交付前实际运行结果：
 
 ```text
-[1/2] 开卷/调卷交错与拒收实测通过：
+[1/3] 开卷/调卷交错与拒收实测通过：
   ✓ 开卷 A-001 并取得正文
   ✓ 调卷时 A-001 已开卷留下，A-002/A-003 转走
   ✓ 已开卷留下的 A-001 在原点交分
@@ -225,7 +239,7 @@ python scripts/concurrency_check.py
   ✓ 新单号在空额出现后可正常整批接收，已开卷 A-005 留下
   ✓ 接收点独立重启后，SQLite 中的拒收结果仍可查回
 
-[2/2] 丢回执 + 原点重启恢复实测通过：
+[2/3] 丢回执 + 原点重启恢复实测通过：
   ✓ 首次交接回执被故障代理吞掉，原点返回“结果未知”
   ✓ 回执丢失后待转卷在原点持续暂停开卷
   ✓ 核对接收点：回执虽丢失，接收决定和两卷已原子入账
@@ -235,11 +249,28 @@ python scripts/concurrency_check.py
   ✓ 恢复完成后原点不会再开已转走的卷
   ✓ 接收点重启后仍只有两卷，接收记录持久化
 
+[3/3] 重试先确认、旧请求后超时实测通过：
+  ✓ 旧请求等待期间，其他卷照常开卷、交分
+  ✓ 旧请求仍等回执时，同一单号重试先确认了接收点决定
+  ✓ 确认后旧请求才超时，仍按已记录决定正常答复
+  ✓ 超时未在单据上留下错误，状态仍为 accepted
+  ✓ 原点不会再开已转走的卷，接收记录仅一份
+
 LIVE_SMOKE_OK
-RACE_OK: 8 opened-and-kept, 16 transferred; no inconsistent outcome
+RACE_OK: 13 opened-and-kept, 11 transferred; no inconsistent outcome
+SNAPSHOT_OK: 1428 order reads during concurrent transfers, all status/item snapshots consistent
+
+临时 SQLite 目录: /tmp/grading-consistency-...
+  ✓ 查单跨提交读取：状态与逐卷去向来自同一次提交
+  ✓ 列单跨提交读取：单据状态与明细一致
+  ✓ 重试先确认、旧请求后超时：按已记录决定答复，单据无 last_error
+  ✓ 原点仍未确认：回执未知，待转卷继续暂停开卷
+CONSISTENCY_OK
 ```
 
-并发检查让 24 卷分别同时发起“开卷”和“调卷”。每次运行中“先开卷并留下”和“先调卷并转走”的数量会随调度变化（例如曾测得 11/13，最终复核为 8/16），但结果全部满足：开卷先成功则调卷单保留该卷；调卷先成功则开卷返回 409、接收点恰有一份卷，没有重复或状态不一致。
+并发检查让 24 卷分别同时发起“开卷”和“调卷”。每次运行中“先开卷并留下”和“先调卷并转走”的数量会随调度变化（例如曾测得 11/13、13/11），但结果全部满足：开卷先成功则调卷单保留该卷；调卷先成功则开卷返回 409、接收点恰有一份卷，没有重复或状态不一致。`SNAPSHOT_OK` 是在并发调卷期间反复查询/列单，逐条断言状态、卷号清单和逐卷去向互相吻合。
+
+`consistency_check.py` 用确定性插入点复现“查单读到一半时另一请求提交了最终结果”，并分别验证单查与列单都返回同一提交状态；同时用本地假接收点验证“重试先确认、旧请求后超时”和“原点仍未确认则继续暂停”两条路径。对修复前的代码，该脚本会在第一条断言处失败。
 
 另外已验证：
 
@@ -253,3 +284,5 @@ RACE_OK: 8 opened-and-kept, 16 transferred; no inconsistent outcome
 2. 未实现阅卷员身份认证/领取锁；需求只要求匿名答卷、开卷取正文和交分，因此当前把“开卷”建模为状态转换，不区分具体阅卷员。
 3. 分数当前允许对同一卷更新（响应中用 `previously_scored` 提示）；如果考试规则要求“一次交分不可改”，可再加约束或复核接口。
 4. 后台对账默认每 3 秒扫描一次 `pending_receiver`；也可随时调用 retry/recover 接口立即对账。
+5. 传输超时后“原点是否已有结果”只看本服务的 SQLite。若接收点已入账、但原点既未收到回执也尚未被重试/对账确认，仍按需求返回“回执未知”并暂停开卷；确认依赖随后一次同单号重试，而不是在本请求里反查接收点。
+6. 查单/列单的“同一次提交快照”由 SQLite 读事务保证（单进程内、WAL 模式）。若将来把 SQLite 换成多主/异步副本，需要在新存储上显式提供等价的读快照语义。
